@@ -2,6 +2,23 @@ name: Build PixelOS GSI
 
 on:
   workflow_dispatch:
+    inputs:
+      device:
+        description: 'Device codename listed in the PixelOS catalog (for example alioth)'
+        required: true
+        default: alioth
+        type: string
+      android:
+        description: 'Android major version of the donor'
+        required: true
+        default: any
+        type: choice
+        options: [any, '15', '16', '17']
+      build:
+        description: 'Exact donor filename or SHA256, or latest'
+        required: true
+        default: latest
+        type: string
 
 permissions:
   contents: read
@@ -38,6 +55,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y curl aria2 openssl patch ca-certificates libarchive-tools default-jre-headless xz-utils
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-33' 'build-tools;33.0.2'
+      - name: Resolve donor from the PixelOS catalog
+        env:
+          DEVICE: ${{ inputs.device }}
+          ANDROID: ${{ inputs.android }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          mkdir -p artifacts
+          python3 scripts/catalog.py list --device "$DEVICE" | tee artifacts/catalog-list.txt
+          python3 scripts/catalog.py resolve --device "$DEVICE" --android "$ANDROID" --build "$BUILD"
       - name: Download and verify the donor ROM
         run: python3 scripts/download-donor.py
       - name: Fetch pinned tools
@@ -58,7 +84,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pixelos-17-gsi-${{ github.run_number }}
+          name: pixelos-gsi-${{ inputs.device }}-${{ github.run_number }}
           path: artifacts/
           if-no-files-found: warn
           retention-days: 7

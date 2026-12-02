@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Port the pinned donor, checking PHH signing before installing its APK."""
+"""Port the catalog-selected PixelOS donor, checking PHH signing before installing its APK."""
 import hashlib
 import json
 import lzma
@@ -17,6 +17,10 @@ APP = ROOT / 'toolchains/treble_app/TrebleApp.apk'
 ARTIFACTS = ROOT / 'artifacts'
 ARTIFACTS.mkdir(exist_ok=True)
 sources = json.loads((ROOT / 'sources.json').read_text())
+donor = json.loads((ARTIFACTS / 'donor.json').read_text())
+DEVICE = donor['device']
+ANDROID = str(donor['android'])
+SDK = str(donor['sdk'])
 sys.path.insert(0, str(MYSTIC))
 os.chdir(MYSTIC)
 
@@ -25,7 +29,7 @@ from cli import ConsoleLogger
 from tools.host import configure_environment
 
 configure_environment()
-report = {'sources': sources, 'runtime_verified': False}
+report = {'sources': sources, 'donor': donor, 'runtime_verified': False}
 
 
 def save_report():
@@ -38,12 +42,23 @@ def certificates(apk):
     return set(re.findall(r'Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)', output))
 
 
+def privapp_permissions_xml():
+    # Mystic ships this file under the donor's SDK when it has one; newer SDKs
+    # without a custom directory fall back to the SDK 34 copy.
+    name = 'system/etc/permissions/privapp-permissions-me.phh.treble.app.xml'
+    for candidate in (MYSTIC / f'patches/{SDK}/custom' / name, MYSTIC / 'patches/34/custom' / name):
+        if candidate.is_file():
+            return candidate
+    raise RuntimeError(f'No privileged permissions XML found for SDK {SDK}')
+
+
 class PixelOSPorter(make.RomPorter):
     def patch(self):
         ctx = self.patch_context
         ctx.resolve_partitions()
         ctx.capture_info()
-        assert ctx.info.android_sdk == '37', f'Expected Android 17 / SDK 37, got {ctx.info}'
+        if str(ctx.info.android_sdk) != SDK:
+            raise RuntimeError(f'Catalog listed SDK {SDK}, but the donor reports {ctx.info.android_sdk}')
         system = Path(ctx.system_root())
         mapping = system / 'etc/selinux/mapping/202604.cil'
         report['vendor_202604_mapping_present'] = mapping.is_file()
@@ -59,7 +74,7 @@ class PixelOSPorter(make.RomPorter):
 
         # A dedicated ROM type ensures that Mystic's init and overlay patches
         # run even though its auto detector does not recognize PixelOS.
-        patch_dir = MYSTIC / 'patches/37/pixelos'
+        patch_dir = MYSTIC / f'patches/{SDK}/pixelos'
         patch_dir.mkdir(parents=True, exist_ok=True)
         (patch_dir / 'config.json').write_text('{"use_stock_init": false}\n')
         if install_phh:
@@ -68,7 +83,7 @@ class PixelOSPorter(make.RomPorter):
             shutil.copy2(APP, dest)
             permissions = patch_dir / 'system/etc/permissions'
             permissions.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(MYSTIC / 'patches/34/custom/system/etc/permissions/privapp-permissions-me.phh.treble.app.xml', permissions)
+            shutil.copy2(privapp_permissions_xml(), permissions)
             print('PHH certificate matches donor platform: installing privileged system-UID app.', flush=True)
         else:
             report['phh_limitation'] = 'Donor platform key differs from public PHH key; system-UID app cannot be installed without the matching platform key.'
@@ -77,9 +92,13 @@ class PixelOSPorter(make.RomPorter):
         save_report()
         # Generic PHH scripts include references to a TrebleDroid-only SELinux
         # domain. Use the donor init domain for this permissive VM experiment.
-        rc = MYSTIC / 'patches/all/17/system/etc/init/vndk.rc'
-        text = rc.read_text().replace('u:r:phhsu_daemon:s0', 'u:r:init:s0')
-        rc.write_text(text)
+        rc = MYSTIC / f'patches/all/{ANDROID}/system/etc/init/vndk.rc'
+        if rc.is_file():
+            rc.write_text(rc.read_text().replace('u:r:phhsu_daemon:s0', 'u:r:init:s0'))
+            report['vndk_rc_patched'] = True
+        else:
+            report['vndk_rc_patched'] = False
+            print(f'::warning::{rc} not found; PHH domain reference left unchanged.', flush=True)
 
         result = super().patch()
         if result:
@@ -100,19 +119,19 @@ class PixelOSPorter(make.RomPorter):
 
 
 save_report()
-porter = PixelOSPorter('pixelos17')
+porter = PixelOSPorter(f'pixelos{ANDROID}')
 porter.logger = ConsoleLogger()
 porter.rom_type = 'pixelos'
 porter.debloat = False
 try:
-    donor = ROOT / 'downloads' / sources['donor']['filename']
-    if porter.build(str(donor)):
+    source = ROOT / 'downloads' / donor['filename']
+    if porter.build(str(source)):
         raise RuntimeError('MysticGSI build failed; see build.log')
     image = Path(porter.output_images['system'])
     with image.open('rb') as stream:
         report['image_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
     report['image_bytes'] = image.stat().st_size
-    destination = ARTIFACTS / 'PixelOS-17-arm64-ab-mystic.img.xz'
+    destination = ARTIFACTS / f'PixelOS-{ANDROID}-{DEVICE}-arm64-ab-mystic.img.xz'
     print(f'Compressing {image} to {destination}', flush=True)
     total = image.stat().st_size
     processed = 0
